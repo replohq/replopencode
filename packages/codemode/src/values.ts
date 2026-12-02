@@ -8,6 +8,18 @@ export class SandboxPromise {
   ) {}
 }
 
+// A promise made by `.then`/`.catch`/`.finally` on `source`. `step` runs the handler once
+// (memoized); `immediate` also settles a promise the handler returned, as JS assimilates it.
+export class DerivedPromise extends SandboxPromise {
+  constructor(
+    readonly source: SandboxPromise,
+    readonly step: Effect.Effect<unknown, unknown>,
+    settle: Effect.Effect<unknown, unknown>,
+  ) {
+    super(undefined, settle)
+  }
+}
+
 export class SandboxDate {
   constructor(readonly time: number) {}
 }

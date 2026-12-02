@@ -424,16 +424,170 @@ describe("timeout interruption of forked calls", () => {
   })
 })
 
-describe("unsupported promise surface", () => {
-  test(".then/.catch/.finally give a clear await-instead error", async () => {
-    for (const method of ["then", "catch", "finally"]) {
-      const diagnostic = await error(`return tools.host.sleepy({ id: 1 }).${method}((x) => x)`)
-      expect(diagnostic.kind).toBe("UnsupportedSyntax")
-      expect(diagnostic.message).toContain(`Promise.prototype.${method} is not supported`)
-      expect(diagnostic.message).toContain("await")
-    }
+describe("promise chaining", () => {
+  test(".catch on a tool call returns the data when the call succeeds", async () => {
+    expect(await value(`return await tools.host.sleepy({ id: 4 }).catch(() => null)`)).toBe(4)
   })
 
+  test(".catch handles a failed call with the same error value a catch block sees", async () => {
+    expect(
+      await value(
+        `return await tools.host.fail({}).catch((e) => ({ caught: e.message, isError: e instanceof Error }))`,
+      ),
+    ).toEqual({
+      caught: "Lookup refused",
+      isError: true,
+    })
+  })
+
+  test(".then maps the value, and its second argument handles a failure", async () => {
+    expect(await value(`return await tools.host.sleepy({ id: 2 }).then((x) => x * 10)`)).toBe(20)
+    expect(await value(`return await tools.host.fail({}).then((x) => "no", (e) => "handled: " + e.message)`)).toBe(
+      "handled: Lookup refused",
+    )
+  })
+
+  test("a .then handler that returns a tool call is assimilated", async () => {
+    expect(await value(`return await tools.host.sleepy({ id: 1 }).then((x) => tools.host.sleepy({ id: x + 1 }))`)).toBe(
+      2,
+    )
+  })
+
+  test("chains compose: .then(...).catch(...).finally(...)", async () => {
+    expect(
+      await value(`
+        const log = []
+        const result = await tools.host.fail({})
+          .then((x) => { log.push("then"); return x })
+          .catch((e) => { log.push("catch"); return "fallback" })
+          .finally(() => { log.push("finally") })
+        return { result, log }
+      `),
+    ).toEqual({ result: "fallback", log: ["catch", "finally"] })
+  })
+
+  test(".finally passes the settlement through, and a throwing handler replaces it", async () => {
+    expect(await value(`return await tools.host.sleepy({ id: 3 }).finally(() => "ignored")`)).toBe(3)
+    expect(
+      await value(`
+        try {
+          await tools.host.fail({}).finally(() => {})
+          return "no"
+        } catch (e) {
+          return e.message
+        }
+      `),
+    ).toBe("Lookup refused")
+    expect(
+      await value(`
+        try {
+          await tools.host.sleepy({ id: 1 }).finally(() => { throw new Error("cleanup failed") })
+          return "no"
+        } catch (e) {
+          return e.message
+        }
+      `),
+    ).toBe("cleanup failed")
+  })
+
+  test("a missing handler passes the settlement through", async () => {
+    expect(await value(`return await tools.host.sleepy({ id: 5 }).then()`)).toBe(5)
+    expect(await value(`return await tools.host.fail({}).then((x) => x).catch((e) => e.message)`)).toBe(
+      "Lookup refused",
+    )
+  })
+
+  test("an unhandled chained failure still fails the program like an await would", async () => {
+    const diagnostic = await error(`return await tools.host.fail({}).then((x) => x)`)
+    expect(diagnostic.message).toContain("Lookup refused")
+  })
+
+  test("a handler runs once even when its promise is awaited twice", async () => {
+    const result = await run(`
+      let calls = 0
+      const p = tools.host.sleepy({ id: 1 }).then((x) => { calls += 1; return x })
+      const a = await p
+      const b = await p
+      return [a, b, calls]
+    `)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.value).toEqual([1, 1, 1])
+    expect(result.toolCalls).toStrictEqual([{ name: "host.sleepy" }])
+  })
+
+  test("Promise.all over per-item chains runs the second-stage calls concurrently", async () => {
+    const trace = makeTrace()
+    const result = await value(
+      `
+        return await Promise.all(
+          [1, 2, 3].map((id) => tools.host.sleepy({ id, ms: 20 }).then((x) => tools.host.sleepy({ id: x * 10, ms: 40 }))),
+        )
+      `,
+      { trace },
+    )
+    expect(result).toEqual([10, 20, 30])
+    expect(trace.starts.slice(3).sort()).toEqual([10, 20, 30])
+    expect(trace.maxActive).toBeGreaterThan(1)
+    // All three second-stage calls overlap rather than running one join at a time.
+    expect(trace.maxActive).toBeGreaterThanOrEqual(3)
+  })
+
+  test("Promise.all with .catch per item keeps the successes", async () => {
+    expect(
+      await value(`
+        return await Promise.all([
+          tools.host.sleepy({ id: 1 }).catch(() => null),
+          tools.host.fail({}).catch(() => null),
+        ])
+      `),
+    ).toEqual([1, null])
+  })
+
+  test("Promise.allSettled and Promise.race accept chained promises", async () => {
+    const settled = await value(`
+      return await Promise.allSettled([tools.host.sleepy({ id: 1 }).then((x) => x + 1), tools.host.fail({}).then((x) => x)])
+    `)
+    expect(settled).toEqual([
+      { status: "fulfilled", value: 2 },
+      { status: "rejected", reason: { name: "Error", message: "Lookup refused" } },
+    ])
+    expect(
+      await value(`
+        return await Promise.race([
+          tools.host.sleepy({ id: 1, ms: 10 }).then((x) => "fast " + x),
+          tools.host.sleepy({ id: 2, ms: 200 }).then((x) => "slow " + x),
+        ])
+      `),
+    ).toBe("fast 1")
+  })
+
+  test("a fire-and-forget chain runs its handler before the execution ends", async () => {
+    const result = await run(`
+      tools.host.sleepy({ id: 1 }).then((x) => console.log("got " + x))
+      return "done"
+    `)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.logs).toStrictEqual(["got 1"])
+  })
+
+  test("a .catch attached to an un-awaited call handles its failure (no unhandled rejection)", async () => {
+    expect(
+      await value(`
+        tools.host.fail({}).catch(() => null)
+        return "ok"
+      `),
+    ).toBe("ok")
+  })
+
+  test("a non-function handler is a clear error", async () => {
+    const diagnostic = await error(`return await tools.host.sleepy({ id: 1 }).then(42)`)
+    expect(diagnostic.message).toContain("Promise.prototype.then expects a function callback")
+  })
+})
+
+describe("unsupported promise surface", () => {
   test("other property reads on a promise hint at the missing await", async () => {
     const diagnostic = await error(`return tools.host.sleepy({ id: 1 }).value`)
     expect(diagnostic.kind).toBe("InvalidDataValue")

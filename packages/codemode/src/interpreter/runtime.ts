@@ -102,6 +102,7 @@ import {
   valueConstructors,
 } from "../stdlib/value.js"
 import {
+  DerivedPromise,
   isSandboxValue,
   SandboxDate,
   SandboxMap,
@@ -705,7 +706,9 @@ class Interpreter<R> {
   private drainPendingSettlements(): Effect.Effect<void, unknown, never> {
     const self = this
     return Effect.gen(function* () {
-      for (const promise of [...self.pendingSettlements]) {
+      // Draining can run handlers that start more fire-and-forget calls, so loop until empty.
+      while (self.pendingSettlements.size > 0) {
+        const promise = self.pendingSettlements.values().next().value as SandboxPromise
         const exit = yield* self.observePromise(promise)
         if (Exit.isSuccess(exit) || Cause.hasInterruptsOnly(exit.cause)) continue
         const failure = normalizeError(Cause.squash(exit.cause))
@@ -2140,6 +2143,7 @@ class Interpreter<R> {
           item instanceof SandboxPromise ? this.settlePromise(item, node) : Effect.succeed(item),
         )
         return Effect.gen(function* () {
+          yield* self.startDerivedSteps(items)
           const values: Array<unknown> = []
           for (const settle of settles) values.push(yield* settle)
           return values
@@ -2152,6 +2156,7 @@ class Interpreter<R> {
             : Effect.succeed({ promise: undefined as SandboxPromise | undefined, exit: Exit.succeed(item as unknown) }),
         )
         return Effect.gen(function* () {
+          yield* self.startDerivedSteps(items)
           const outcomes: Array<unknown> = []
           for (const observation of observations) {
             const { exit, promise } = yield* observation
@@ -2189,21 +2194,31 @@ class Interpreter<R> {
             node,
           )
         }
+        // A chained item races on the promise at the root of its chain, and only the winner's
+        // handlers run afterwards: handlers must not run concurrently (see chainPromise). The
+        // race observes every chained item, so a loser's failure is never an unhandled rejection.
+        const rootOf = (promise: SandboxPromise): SandboxPromise =>
+          promise instanceof DerivedPromise ? rootOf(promise.source) : promise
+        for (const item of items) if (item instanceof DerivedPromise) this.pendingSettlements.delete(item)
         const observations = items.map((item, index) =>
           item instanceof SandboxPromise
-            ? Effect.map(this.observePromise(item), (exit) => ({ index, exit }))
+            ? Effect.map(this.observePromise(rootOf(item)), (exit) => ({ index, exit }))
             : Effect.succeed({ index, exit: Exit.succeed(item as unknown) }),
         )
         return Effect.gen(function* () {
           // First settlement (fulfilled OR rejected) wins; the observations never fail, so
           // racing them yields exactly that. Losing in-flight calls are then interrupted.
           const winner = yield* Effect.raceAll(observations)
-          for (const [index, item] of items.entries()) {
-            if (index === winner.index || !(item instanceof SandboxPromise) || item.fiber === undefined) continue
-            item.interrupted = true
-            yield* Fiber.interrupt(item.fiber)
-          }
           const winningItem = items[winner.index]
+          const winningRoot = winningItem instanceof SandboxPromise ? rootOf(winningItem) : undefined
+          for (const [index, item] of items.entries()) {
+            if (index === winner.index || !(item instanceof SandboxPromise)) continue
+            const root = rootOf(item)
+            if (root === winningRoot || root.fiber === undefined) continue
+            root.interrupted = true
+            yield* Fiber.interrupt(root.fiber)
+          }
+          if (winningItem instanceof DerivedPromise) return yield* self.settlePromise(winningItem, node)
           return yield* self.unwrapPromiseExit(
             winningItem instanceof SandboxPromise ? winningItem : undefined,
             winner.exit,
@@ -2212,6 +2227,15 @@ class Interpreter<R> {
         })
       }
     }
+  }
+
+  // Runs each chained item's handler in index order before a combinator joins them, so tool
+  // calls those handlers start (`items.map((i) => tools.a(i).then((r) => tools.b(r)))`) run
+  // concurrently instead of one join at a time. Failures surface later, when joined.
+  private startDerivedSteps(items: ReadonlyArray<unknown>): Effect.Effect<void> {
+    return Effect.gen(function* () {
+      for (const item of items) if (item instanceof DerivedPromise) yield* Effect.exit(item.step)
+    })
   }
 
   private invokeFunction(fn: CodeModeFunction, args: Array<unknown>): Effect.Effect<unknown, unknown, R> {
@@ -2292,7 +2316,60 @@ class Interpreter<R> {
     if (ref.receiver instanceof SandboxURLSearchParams) {
       return this.invokeURLSearchParamsMethod(ref.receiver, ref.name, args, node)
     }
+    if (ref.receiver instanceof SandboxPromise) {
+      return this.chainPromise(ref.receiver, ref.name, args, node)
+    }
     throw new InterpreterRuntimeError(`Method '${ref.name}' is not available in CodeMode.`, node)
+  }
+
+  // `.then`/`.catch`/`.finally` return a derived promise whose handler runs once, on the fiber
+  // that first observes it (await, a Promise combinator, or the end-of-program drain). Handlers
+  // never get fibers of their own because the interpreter's scope stack is shared mutable state;
+  // tool calls a handler starts still run concurrently on their own fibers.
+  private chainPromise(
+    source: SandboxPromise,
+    name: string,
+    args: Array<unknown>,
+    node: AstNode,
+  ): Effect.Effect<DerivedPromise, never, R> {
+    const self = this
+    const label = `Promise.prototype.${name}`
+    // A missing handler passes the settlement through, as in JS.
+    const handler = (callback: unknown) =>
+      callback === undefined || callback === null ? undefined : this.applyCollectionCallback(callback, label, node)
+    const onFulfilled = name === "then" ? handler(args[0]) : undefined
+    const onRejected = name === "then" ? handler(args[1]) : name === "catch" ? handler(args[0]) : undefined
+    const onFinally = name === "finally" ? handler(args[0]) : undefined
+    const settleValue = (value: unknown) =>
+      value instanceof SandboxPromise ? self.settlePromise(value, node) : Effect.succeed(value)
+
+    const run = Effect.flatMap(Effect.exit(this.settlePromise(source, node)), (exit) => {
+      if (onFinally) {
+        // A finally handler's own failure replaces the settlement; otherwise it passes through.
+        return Effect.flatMap(Effect.flatMap(onFinally([]), settleValue), () =>
+          Exit.isSuccess(exit) ? Effect.succeed(exit.value) : Effect.failCause(exit.cause),
+        )
+      }
+      if (Exit.isSuccess(exit)) return onFulfilled ? onFulfilled([exit.value]) : Effect.succeed(exit.value)
+      // Execution teardown (timeout/host interruption) is not a rejection a handler may catch.
+      if (!onRejected || exit.cause.reasons.some(Cause.isInterruptReason)) return Effect.failCause(exit.cause)
+      return onRejected([caughtErrorValue(Cause.squash(exit.cause))])
+    })
+
+    return Effect.map(Effect.cached(run), (step) => {
+      // The step needs R, which every observer's fiber provides: promises are only observed
+      // from inside this interpreter's own run.
+      const handled = step as Effect.Effect<unknown, unknown>
+      const promise = new DerivedPromise(
+        source,
+        handled,
+        Effect.flatMap(handled, (value) => settleValue(value)),
+      )
+      // The derived promise now handles the source's failure, as attaching .catch does in JS.
+      self.pendingSettlements.delete(source)
+      self.pendingSettlements.add(promise)
+      return promise
+    })
   }
 
   private invokeStringReplacer(
@@ -3064,18 +3141,11 @@ class Interpreter<R> {
         return new ComputedValue(undefined)
       }
 
-      // Any property access on a promise is a confused program (`p.then(...)`, `p.value`);
-      // reading `undefined` here would hide the missing await, so both paths get an explicit,
-      // await-hinting error instead of the forgiving unknown-property fallthrough.
+      // `.then`/`.catch`/`.finally` chain like JS. Any other property read on a promise
+      // (`p.value`) is a missing await; reading `undefined` would hide it, so it gets an
+      // explicit, await-hinting error instead of the forgiving unknown-property fallthrough.
       if (objectValue instanceof SandboxPromise) {
-        if (key === "then" || key === "catch" || key === "finally") {
-          throw new InterpreterRuntimeError(
-            `Promise.prototype.${String(key)} is not supported in CodeMode; use await instead (with try/catch to handle failures) - e.g. \`const result = await tools.ns.tool(...)\`.`,
-            propertyNode,
-            "UnsupportedSyntax",
-            [supportedSyntaxMessage],
-          )
-        }
+        if (key === "then" || key === "catch" || key === "finally") return new IntrinsicReference(objectValue, key)
         throw new InterpreterRuntimeError(
           "This value is an un-awaited Promise and has no readable properties; await it first - e.g. `const result = await tools.ns.tool(...)`.",
           objectNode,
